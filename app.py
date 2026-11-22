@@ -118,6 +118,9 @@ def post_process(result):
     is_reverse = False
     if len(valid_dates) >= 2:
         is_reverse = valid_dates[0] > valid_dates[-1]
+    if len(valid_dates) >= 2 and valid_dates[0] == valid_dates[-1]:
+        # Every line on one day: the printed balances say which way round (Karr's bankorder, 22 Nov 2026).
+        is_reverse = _balances_run_backwards(txns)
 
     # Work in chronological order (oldest first)
     ordered = list(reversed(txns)) if is_reverse else list(txns)
@@ -184,7 +187,31 @@ def post_process(result):
             prev = bal
 
     result['filled'] = {'balances': filled_balances, 'amounts': inferred_amounts}
+    # Every statement comes out oldest line first (Karr's bankorder, 22 Nov 2026): a newest-first
+    # file is turned over as a whole, never sorted by date, so one day's lines keep the bank's order.
+    result['transactions'] = ordered
     return result
+
+
+def _balances_run_backwards(txns):
+    """True when the printed balances follow from line to line only when read bottom up."""
+    def follows(ls):
+        links = 0
+        for a, b in zip(ls, ls[1:]):
+            pa, pb = _pbv(a.get('balance')), _pbv(b.get('balance'))
+            if pa is None or pb is None:
+                continue
+            try:
+                w = float(str(b.get('withdrawal', '')).replace(',', '')) if b.get('withdrawal') else 0
+                d = float(str(b.get('deposit', '')).replace(',', '')) if b.get('deposit') else 0
+            except (ValueError, TypeError):
+                return False, links
+            if round(pa + d - w, 2) != round(pb, 2):
+                return False, links
+            links += 1
+        return True, links
+    given, turned = follows(list(txns)), follows(list(reversed(txns)))
+    return turned[0] and turned[1] > 0 and not given[0]
 
 
 def _form_flag(value, default):
