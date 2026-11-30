@@ -143,7 +143,8 @@ def post_process(result):
     # reader never takes a balance the parser computed for one the bank printed:
     # a statement whose balances were all computed "adds up" because this code
     # made it so, which proves nothing about the amounts.
-    filled_balances = 0
+    # A parser may compute some balances itself (HBZ prints one per day, not per line): those count too.
+    filled_balances = sum(1 for t in ordered if t.get('balance_source') == 'computed')
     inferred_amounts = 0
 
     if have_balances < len(ordered) * 0.5 and opening is not None:
