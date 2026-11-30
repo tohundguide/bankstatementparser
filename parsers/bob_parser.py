@@ -52,6 +52,15 @@ class BankOfBarodaParser(BaseBankParser):
         account_info = self._extract_account_info(raw_text)
         period = self._extract_period(raw_text)
 
+        if self._BOBWORLD_HEADER_RE.search(raw_text):
+            return {
+                'bank_name': self.BANK_NAME,
+                'bank_code': self.BANK_CODE,
+                'account_info': account_info,
+                'period': period,
+                'transactions': self._parse_bob_world(raw_text),
+            }
+
         lines = raw_text.split('\n')
         transactions = []
         current_txn = None
@@ -233,6 +242,138 @@ class BankOfBarodaParser(BaseBankParser):
             'transactions': transactions,
         }
 
+    # ── "bob World Internet" (net-banking) statement ──
+    #
+    # TRAN DATE | VALUE DATE | NARRATION | CHQ.NO. | WITHDRAWAL(DR) | DEPOSIT(CR) | BALANCE(INR)
+    #
+    # pdfplumber gives one row as up to three lines, because the withdrawal is
+    # vertically centred in a two-line row and so lands on a line of its own:
+    #
+    #   20/03/2026 20/03/2026 NEFT-BARBW26000000001-RAVI 8,497.45Cr
+    #   12,000.00
+    #   KUMAR TEST-UNIO
+    #
+    # while a deposit, or any amount of a one-line row, stays on the date line:
+    #
+    #   21/03/2026 21/03/2026 RTGS-XXXXR22026032100000002-ACME 9,00,000.00 9,08,497.45Cr
+    #   SERVICES LLP
+    #
+    # The text never says which column an amount came from, so withdrawal vs
+    # deposit is decided from the running balance. These statements are printed
+    # newest first; they are returned oldest first.
+
+    _BOBWORLD_HEADER_RE = re.compile(
+        r'TRAN\s+DATE\s+VALUE\s+DATE\s+NARRATION', re.IGNORECASE)
+    _BOBWORLD_ROW_RE = re.compile(
+        r'^(\d{2}/\d{2}/\d{4})(?:\s+\d{2}/\d{2}/\d{4})?\s+'    # tran date [value date]
+        r'(.*?)'                                               # narration (first line)
+        r'(?:\s+([\d,]+\.\d{2}))?'                             # amount, when on this line
+        r'\s+(-?[\d,]+\.\d{2})\s*(Cr|Dr)\.?$',                 # balance
+        re.IGNORECASE)
+    _BOBWORLD_AMOUNT_LINE_RE = re.compile(r'^[\d,]+\.\d{2}$')
+    _BOBWORLD_SKIP_RE = re.compile(
+        r'Page\s+\d+\s+of\s+\d+\s*$'
+        r'|^\*?\s*This is (?:a )?computer'
+        r'|^TRAN\s+DATE\b'
+        r'|^(?:Opening|Closing)\s+Balance\b'
+        r'|^Total\b',
+        re.IGNORECASE)
+
+    def _parse_bob_world(self, raw_text: str) -> List[Dict]:
+        rows = []
+        cur = None
+        in_table = False
+
+        for line in raw_text.split('\n'):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if self._BOBWORLD_HEADER_RE.search(stripped):
+                in_table = True
+                continue
+            if not in_table or self._BOBWORLD_SKIP_RE.search(stripped):
+                continue
+
+            m = self._BOBWORLD_ROW_RE.match(stripped)
+            if m:
+                narration = m.group(2).strip()
+                chq_ref = ''
+                chq_m = re.search(r'\s(\d{6,9})$', narration)
+                if chq_m:
+                    chq_ref = chq_m.group(1)
+                    narration = narration[:chq_m.start()].strip()
+                balance = m.group(4).replace(',', '')
+                suffix = m.group(5).capitalize()
+                cur = {
+                    'date': self._normalize_date(m.group(1)),
+                    'particulars': narration,
+                    'chq_ref': chq_ref,
+                    'withdrawal': '',
+                    'deposit': '',
+                    'balance': f'{balance}{suffix}',
+                    '_amount': (m.group(3) or '').replace(',', ''),
+                    '_own_line': False,     # amount sat on a line of its own
+                    '_wrapped': False,      # narration ran over several lines
+                }
+                rows.append(cur)
+                continue
+
+            if cur is None:
+                continue
+            if self._BOBWORLD_AMOUNT_LINE_RE.match(stripped) and not cur['_amount']:
+                cur['_amount'] = stripped.replace(',', '')
+                cur['_own_line'] = True
+                continue
+            cur['particulars'] += ' ' + stripped
+            cur['_wrapped'] = True
+
+        if not rows:
+            return rows
+
+        # parse_balance_value: a minus sign and a Dr suffix together still mean overdrawn
+        bals = [self.parse_balance_value(r['balance']) or 0.0 for r in rows]
+        amts = [float(r['_amount']) if r['_amount'] else None for r in rows]
+
+        def explains(i, j):
+            """Does row i's amount account for the move from row j's balance?"""
+            return (amts[i] is not None
+                    and abs(abs(bals[i] - bals[j]) - amts[i]) < 0.011)
+
+        n = len(rows)
+        newest_first = sum(explains(i, i + 1) for i in range(n - 1))
+        oldest_first = sum(explains(i, i - 1) for i in range(1, n))
+        if newest_first > oldest_first:
+            rows.reverse()
+            bals.reverse()
+            amts.reverse()
+
+        for i, row in enumerate(rows):
+            amt = amts[i]
+            if amt is not None:
+                if i > 0 and explains(i, i - 1):
+                    is_deposit = bals[i] > bals[i - 1]
+                else:
+                    is_deposit = self._bob_world_guess_deposit(row, amt, bals[i])
+                row['deposit' if is_deposit else 'withdrawal'] = row['_amount']
+            row['particulars'] = re.sub(r'\s+', ' ', row['particulars']).strip()
+            for key in ('_amount', '_own_line', '_wrapped'):
+                del row[key]
+
+        return rows
+
+    def _bob_world_guess_deposit(self, row: Dict, amt: float, bal: float) -> bool:
+        """
+        Withdrawal or deposit for a row the running balance cannot settle — the
+        oldest row (nothing precedes it) or a row next to a gap in the statement.
+        """
+        if row['_own_line']:
+            return False            # only withdrawals are printed on their own line
+        if row['_wrapped']:
+            return True             # a wrapped row keeps only a deposit on the date line
+        if amt > bal + 0.005:
+            return False            # a deposit this size would mean a negative balance before it
+        return self.finacle_parse_direction(row['particulars']) != 'debit'
+
     def _parse_bal_numeric(self, bal_str: str) -> float:
         """Parse balance string to numeric value."""
         if not bal_str:
@@ -266,15 +407,18 @@ class BankOfBarodaParser(BaseBankParser):
             'type': '',
         }
 
-        m = re.search(r'Account\s*(?:No|Number)[:\s]+(\d+)', raw_text, re.IGNORECASE)
+        # Net-banking statements mask the middle digits: 123XXXXXXXX789
+        m = re.search(r'Account\s*(?:No|Number)[:\s]+(\d[\dXx*]*)', raw_text, re.IGNORECASE)
         if m:
             info['account_number'] = m.group(1)
 
         m = re.search(r'Customer\s*Name[:\s]+(.+?)(?:\n|Account|Branch|IFSC)', raw_text, re.IGNORECASE)
+        if not m:
+            m = re.search(r'Account\s+Holder\s+Name\s*:\s*(.+?)\s*(?:Address\s*:|\n)', raw_text, re.IGNORECASE)
         if m:
             info['account_holder'] = m.group(1).strip()
 
-        m = re.search(r'IFSC[:\s]+(BARB\w+)', raw_text, re.IGNORECASE)
+        m = re.search(r'IFSC(?:\s*Code)?[:\s]+(BARB\w+)', raw_text, re.IGNORECASE)
         if m:
             info['ifsc'] = m.group(1)
 
@@ -283,6 +427,8 @@ class BankOfBarodaParser(BaseBankParser):
             info['branch'] = m.group(1).strip()
 
         m = re.search(r'(?:Account\s*Type|Product)[:\s]+(.+?)(?:\n|Currency)', raw_text, re.IGNORECASE)
+        if not m:
+            m = re.search(r'Statement of transactions in\s+(.+?)\s+\d[\dXx*]*\s+in\b', raw_text, re.IGNORECASE)
         if m:
             info['type'] = m.group(1).strip()
 
