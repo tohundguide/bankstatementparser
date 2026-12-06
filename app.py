@@ -38,6 +38,7 @@ from parsers import llm_parser
 from parsers.table_reader import read_table, text_layout
 from exporters.excel_exporter import export_to_excel, export_to_csv
 from statement_merger import merge_statements, verification_stats
+from completeness import check_completeness, completeness_warning
 from api_auth import require_api_key
 
 from flask_cors import CORS
@@ -1907,6 +1908,17 @@ def api_parse():
 
         v_pct = (v_match / v_total * 100) if v_total > 0 else 0
 
+        # 6b. Completeness (parserscan): the tie above cannot see a row never read. Compare with what the
+        #     statement prints about itself (closing balance, totals, counts, pages); only when it prints them.
+        verification = {'matched': v_match, 'total': v_total, 'percent': round(v_pct, 1)}
+        completeness = check_completeness(raw_text, transactions, pages_seen=read_info.get('pages'),
+                                          pages_stated=_pages_stated(raw_text))
+        complete_said = None
+        if completeness['checks']:
+            verification['complete'] = completeness['complete']
+            verification['completeness'] = completeness['checks']
+            complete_said = completeness_warning(completeness)
+
         # 7. Build response (contract/v1: today's fields kept, v1 fields beside them)
         response_data = build_api_response(
             result, transactions,
@@ -1914,9 +1926,11 @@ def api_parse():
             read_method=read_info.get('method'),
             pages_seen=read_info.get('pages'),
             pages_stated=_pages_stated(raw_text),
-            verification={'matched': v_match, 'total': v_total, 'percent': round(v_pct, 1)},
+            verification=verification,
             preview=preview_rows,
         )
+        if complete_said:
+            response_data['warnings'].append(complete_said)
 
         # Optional: generate Excel/CSV and include download link
         if output_format == 'excel':

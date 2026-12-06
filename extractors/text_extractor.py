@@ -151,9 +151,12 @@ def _extract_from_pdf_info(filepath: str, password: str = None):
                 except Exception:
                     pass
             text = '\n'.join(pages)
-            if text.strip():
+            if text.strip() and not _thin_text_layer(text, n_pages):
                 logger.info(f"Extracted {len(text)} chars via pdfplumber")
                 return text, {'method': 'pdf_text', 'pages': n_pages}
+            if text.strip():
+                ocr = _ocr_over_thin_layer(filepath, text, n_pages)
+                return ocr if ocr is not None else (text, {'method': 'pdf_text', 'pages': n_pages})
     except Exception as e:
         logger.debug(f"pdfplumber failed: {e}")
     
@@ -191,9 +194,13 @@ def _extract_from_pdf_info(filepath: str, password: str = None):
             if page_text:
                 pages.append(page_text)
         text = '\n'.join(pages)
-        if text.strip():
+        if text.strip() and not _thin_text_layer(text, n_pages):
             logger.info(f"Extracted {len(text)} chars via PyPDF2")
             return text, {'method': 'pdf_text', 'pages': n_pages}
+        if text.strip():
+            ocr = _ocr_over_thin_layer(filepath, text, n_pages)
+            if ocr is not None:
+                return ocr
     except ValueError:
         raise  # Re-raise password errors
     except Exception as e:
@@ -227,6 +234,32 @@ def _extract_from_pdf_info(filepath: str, password: str = None):
             )
     
     raise ValueError("Could not extract text from PDF. The file may be empty or corrupted.")
+
+
+# A scanned statement sometimes carries a few words of real text on top of the
+# page images: a scanner's stamp, a "Page 1" footer, a digital-signature line.
+# That text layer is non-empty, so without this check the scan was never sent to
+# OCR and the parse failed with nothing to read (parserscan, 6 Dec 2026). A genuine
+# text statement holds well over a thousand characters a page, so a layer under
+# _THIN_CHARS_PER_PAGE characters a page is treated as a stamp over a scan.
+_THIN_CHARS_PER_PAGE = 120
+
+
+def _thin_text_layer(text: str, n_pages) -> bool:
+    return len((text or '').strip()) < _THIN_CHARS_PER_PAGE * max(1, n_pages or 1)
+
+
+def _ocr_over_thin_layer(filepath: str, text: str, n_pages):
+    """OCR a PDF whose text layer is only a stamp; the OCR wins when it reads more."""
+    try:
+        ocr = _extract_via_ocr(filepath)
+    except Exception as e:
+        logger.info(f"Thin text layer, OCR unavailable ({e}); keeping the text layer")
+        return None
+    if len(ocr.strip()) > len(text.strip()):
+        logger.info(f"Thin text layer ({len(text.strip())} chars); OCR read {len(ocr)} chars")
+        return ocr, {'method': 'ocr', 'pages': n_pages}
+    return None
 
 
 def _get_common_passwords(filepath: str) -> list:
@@ -304,6 +337,14 @@ def _extract_via_ocr(filepath: str) -> str:
             raise RuntimeError(f"Could not convert PDF page {page_no} to an image: {e}")
         try:
             text = pytesseract.image_to_string(img, config=_OCR_CONFIG)
+            if len(text.strip()) < _EMPTY_PAGE_CHARS:
+                # A phone photo of a printed page: grey, uneven light, and Tesseract
+                # reads nothing at all. Flattening the background first lets it read
+                # the page (parserscan: 0 -> ~1,700 characters a page). Only an empty
+                # page pays for the second pass; a page that read is never re-read.
+                again = pytesseract.image_to_string(_flatten_background(img), config=_OCR_CONFIG)
+                if len(again.strip()) > len(text.strip()):
+                    text = again
         except Exception as e:
             logger.warning(f"  OCR page {page_no} failed: {e}")
             return ''
@@ -317,6 +358,16 @@ def _extract_via_ocr(filepath: str) -> str:
 
 
 _OCR_CONFIG = r'--oem 3 --psm 6'
+_EMPTY_PAGE_CHARS = 100
+
+
+def _flatten_background(img):
+    """Grey page -> black text on white: subtract a blurred maximum (the paper's own
+    light) from the page, then stretch the contrast."""
+    from PIL import ImageChops, ImageFilter, ImageOps
+    g = img.convert('L')
+    paper = g.filter(ImageFilter.MaxFilter(31)).filter(ImageFilter.GaussianBlur(15))
+    return ImageOps.autocontrast(ImageChops.invert(ImageChops.subtract(paper, g)), cutoff=1)
 _PDFIUM_LOCK = threading.Lock()   # PDFium is not thread-safe
 
 _TESSERACT_PATHS = [

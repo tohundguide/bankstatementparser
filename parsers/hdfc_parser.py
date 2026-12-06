@@ -69,6 +69,9 @@ class HDFCBankParser(BaseBankParser):
     DETECTION_RULES = [
         (r"\bHDFC0\w{6}\b", 10, True),
         ("HDFCBANKLIMITED", 10, False),
+        # a scan read by OCR keeps the spaces (parserscan): "HDFC BANK LIMITED", "Withdrawal Amt. ... Deposit Amt."
+        (r"HDFC\s*BANK\s*LIMITED", 10, True),
+        (r"Withdrawal\s*Amt\.?.{0,40}Deposit\s*Amt", 3, True),
         ("hdfcbank.com", 10, False),
         ("Statementof account", 3, False),
         ("PageNo.:", 1, False),

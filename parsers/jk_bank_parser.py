@@ -51,7 +51,9 @@ class JKBankParser(BaseBankParser):
     DETECTION_RULES = [
         (r"\bJAKA0\w{5,6}\b", 10, True),
         # OCR'd statements: Tesseract reads the "0" in JAKA0… as a letter O.
-        (r"\bJAKA[0O][A-Z0-9]{5,6}\b", 10, True),
+        # Only the letter-O form: the digit form is the rule above, and one IFSC counted twice (20) outscored
+        # another bank's own name on its scan when a narration named a J&K payee (parserscan).
+        (r"\bJAKAO[A-Z0-9]{5,6}\b", 10, True),
         ("jkbank.com", 10, False),
         # Column header of the branch-printed "STATEMENT OF ACCOUNT FOR THE
         # PERIOD FROM … TO …" layout (punctuation optional — OCR adds dots).
