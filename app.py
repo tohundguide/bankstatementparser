@@ -38,7 +38,7 @@ from parsers import llm_parser
 from parsers.table_reader import read_table, text_layout
 from exporters.excel_exporter import export_to_excel, export_to_csv
 from statement_merger import merge_statements, verification_stats
-from completeness import check_completeness, completeness_warning
+from completeness import add_parser_proof, check_completeness, completeness_warning
 from api_auth import require_api_key
 
 from flask_cors import CORS
@@ -1913,6 +1913,7 @@ def api_parse():
         verification = {'matched': v_match, 'total': v_total, 'percent': round(v_pct, 1)}
         completeness = check_completeness(raw_text, transactions, pages_seen=read_info.get('pages'),
                                           pages_stated=_pages_stated(raw_text))
+        add_parser_proof(completeness, result.get('proof'))
         complete_said = None
         if completeness['checks']:
             verification['complete'] = completeness['complete']

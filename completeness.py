@@ -126,6 +126,30 @@ def check_completeness(raw_text: str, transactions: List[Dict], *, pages_seen=No
     return {'complete': (all(c['ok'] for c in checks) if checks else None), 'checks': checks}
 
 
+def add_parser_proof(result: Dict, proof) -> Dict:
+    """A parser that proves itself against what only its own bank prints (a section's total, a day's ledger
+    balance: Bank of America) adds those checks. A check the contract names (closing, opening, debits,
+    credits) joins the list; any other (a section total, a day's balance) stays out of the list but, when it
+    fails, makes the read incomplete and is named in the warning. A figure missing on either side fails."""
+    also = result.setdefault('also', [])
+    for key, v in (proof or {}).items():
+        if not (isinstance(v, dict) and 'read' in v and 'printed' in v):
+            continue
+        r, s = v['read'], v['printed']
+        try:
+            ok = r is not None and s is not None and abs(float(r) - float(s)) < 0.02
+        except (TypeError, ValueError):
+            ok = False
+        if key in _SAYS and isinstance(r, (int, float)) and isinstance(s, (int, float)):
+            result['checks'] = [c for c in result['checks'] if c['check'] != key]
+            result['checks'].append({'check': key, 'stated': s, 'read': r, 'ok': ok})
+        elif not ok:
+            also.append(f'the statement prints {s} for {key}; the rows read give {r}')
+    if result['checks'] or also:
+        result['complete'] = all(c['ok'] for c in result['checks']) and not also
+    return result
+
+
 _SAYS = {
     'closing': 'the statement says the closing balance is {s:,.2f}; the last row read ends at {r:,.2f}',
     'opening': 'the statement says the opening balance is {s:,.2f}; the first row read starts from {r:,.2f}',
@@ -139,8 +163,9 @@ _SAYS = {
 
 def completeness_warning(result: Dict) -> Optional[str]:
     bad = [c for c in result.get('checks') or [] if not c['ok']]
-    if not bad:
+    also = list(result.get('also') or [])
+    if not bad and not also:
         return None
-    parts = [_SAYS[c['check']].format(s=c['stated'], r=c['read']) for c in bad]
+    parts = [_SAYS[c['check']].format(s=c['stated'], r=c['read']) for c in bad] + also
     return ('Rows may be missing: ' + '; '.join(parts) +
             '. Every row read may still tie, so compare with the statement before relying on it.')
