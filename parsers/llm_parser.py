@@ -308,12 +308,12 @@ def _build_prompt(raw_text: str) -> str:
     """Build the prompt for Gemini to parse a bank statement."""
     text_sample = raw_text[:6000]
     
-    return f"""You are a bank statement parser. Extract ALL transactions from this Indian bank statement text.
+    return f"""You are a bank statement parser. Extract ALL transactions from this bank statement text (any country).
 
 IMPORTANT RULES:
 1. Extract EVERY transaction row — do not skip any
 2. Dates should be in DD-MM-YYYY or DD/MM/YYYY format as they appear
-3. For amounts: remove commas, keep as strings like "1500.00"
+3. For amounts: write a plain figure with a dot for the decimals, as a string like "1500.00". Read the mark the bank itself uses for decimals first: "1,500.00" and "1.500,00" and "1 500,00" are all "1500.00", and "65,44" is "65.44", never "6544". A minus stays
 4. Balance may have Cr/Dr suffix — keep it as-is (e.g. "25000.00Cr")
 5. Leave empty fields as empty strings ""
 6. Detect the bank name from the header
