@@ -24,6 +24,12 @@ to the next rung (or refuses).
      the withdrawal is the balance printed. Two different reads that both
      pass, or none: no read.
 
+  5. Only when no layout proves itself that way, the table is read once more as many US banks
+     print it (2.7.0): a day without its year ('Oct 1'), its year taken from the period printed
+     on the page, and a balance on the last row of a day only. Every stretch between two printed
+     balances must then add up, at least three of them, and the opening and the closing it comes
+     to must themselves be printed on the page: a misread figure or a lost row breaks one of those.
+
 Nothing is learned or kept: the file is read in memory and forgotten.
 """
 
@@ -182,7 +188,7 @@ class Refused(Exception):
     """The table cannot be read without a guess; the message names the row."""
 
 
-def _rows(pages_lines: List[List[List[dict]]]):
+def _rows(pages_lines: List[List[List[dict]]], daily: bool = False):
     """Dated rows with their narration and figures; the header's roles; the opening/closing printed above or below."""
     header_roles: List[str] = []
     ref_band = None
@@ -260,7 +266,9 @@ def _rows(pages_lines: List[List[List[dict]]]):
                 rest = rest[1:]
                 while rest and _TIME.match(rest[0]['text']):
                     rest = rest[1:]
-            if len(figs) < 2:
+            if daily and len(figs) == 1:
+                pass  # an amount alone: _balance_apart says so by where it stands
+            elif len(figs) < 2:
                 raise Refused(f'the row of {day} does not print both an amount and a balance')
             if len(figs) > 3:
                 raise Refused(f'the row of {day} prints more figures than a statement has columns')
@@ -269,9 +277,79 @@ def _rows(pages_lines: List[List[List[dict]]]):
                 c = (w['x0'] + w['x1']) / 2
                 (ref if ref_band and ref_band[0] <= c <= ref_band[1] else narr).append(w['text'])
             rows.append({'day': day, 'value_day': value_day, 'narration': ' '.join(narr), 'reference': ' '.join(ref),
-                         'amounts': figs[:-1], 'balance': figs[-1]})
+                         'amounts': figs[:-1] if len(figs) > 1 else figs, 'balance': figs[-1] if len(figs) > 1 else None})
             last_row_bottom = line[0]['bottom']
     return rows, header_roles, opening, closing
+
+
+def _balance_apart(rows) -> bool:
+    """A figure alone on its row is an amount only where it stands clear of the balance column."""
+    edges = [r['balance'][4] for r in rows if r['balance']]
+    if len(edges) < MIN_ROWS or max(edges) - min(edges) > 24:
+        return False
+    return all(r['balance'] or r['amounts'][0][4] < min(edges) - 12 for r in rows)
+
+
+_DAY = r'(?:([A-Za-z]{3,9})\.?\s+(\d{1,2}),?|(\d{1,2})\s+([A-Za-z]{3,9})\.?,?)\s+(\d{4})'
+_PERIOD_WORDS = re.compile(_DAY + r'\s*(?:to|through|thru|until|-|–)\s*' + _DAY)
+
+
+def _month(name: str) -> Optional[int]:
+    return MONTHS.get(name[:3].lower())
+
+
+def _printed_period(raw_text: str) -> Optional[Tuple[date, date]]:
+    """'Oct 1, 2026 to Oct 14, 2026' as two days; None when it prints none, or two that differ."""
+    found = set()
+    for m in _PERIOD_WORDS.finditer(raw_text or ''):
+        g = m.groups()
+        ends = []
+        for k in (0, 5):
+            mon, day = (_month(g[k]), g[k + 1]) if g[k] else (_month(g[k + 3]), g[k + 2])
+            ends.append(_real(int(g[k + 4]), mon, int(day)) if mon else None)
+        if all(ends) and ends[0] <= ends[1] and (ends[1] - ends[0]).days < 366:
+            found.add(tuple(ends))
+    return found.pop() if len(found) == 1 else None
+
+
+_FIGURE = r'(-?)\$?\s?((?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{2})(?!\d)'
+_ENDING = re.compile(r'\b(?:ending|closing)\s+balance\b', re.IGNORECASE)
+_BEGINNING = re.compile(r'\b(?:beginning|opening)\s+balance\b', re.IGNORECASE)
+
+
+def _printed_ending(raw_text: str) -> Optional[float]:
+    """The balance the page says it ends at: beside the words, or last under a heading that ends with them."""
+    lines = (raw_text or '').splitlines()
+    for i, line in enumerate(lines):
+        m = _ENDING.search(line)
+        if not m:
+            continue
+        figs = re.findall(_FIGURE, line[m.end():])
+        if not figs and not line[m.end():].strip(' :') and _BEGINNING.search(line[:m.start()]) and i + 1 < len(lines):
+            under = re.findall(_FIGURE, lines[i + 1])
+            figs = under[-1:] if len(under) >= 2 else []
+        if len(figs) == 1:
+            sign, n = figs[0]
+            return round(float(n.replace(',', '')) * (-1 if sign else 1), 2)
+    return None
+
+
+def _with_years(pages_lines, period: Tuple[date, date]):
+    """The same lines, each day that prints no year given the one that puts it inside the period."""
+    def dated(line):
+        if len(line) < 3:
+            return line
+        a, b = line[0]['text'].rstrip('.,'), line[1]['text'].rstrip('.,')
+        mon, day = (a, b) if b.isdigit() else (b, a)
+        if not (day.isdigit() and len(day) <= 2 and re.fullmatch(r'[A-Za-z]{3,9}', mon) and _month(mon)) or \
+                re.fullmatch(r'\d{4}', line[2]['text']):
+            return line
+        fits = {d for y in {period[0].year, period[1].year} if (d := _real(y, _month(mon), int(day))) and period[0] <= d <= period[1]}
+        if len(fits) != 1:
+            raise Refused(f'the day "{a} {b}" is not inside the period the statement prints')
+        d = fits.pop()
+        return [{**line[0], 'text': f'{d.day:02d}-{mon[:3].title()}-{d.year}', 'x1': line[1]['x1']}] + line[2:]
+    return [[dated(line) for line in lines] for lines in pages_lines]
 
 
 def _digits(printed: str) -> str:
@@ -350,18 +428,41 @@ def _moves(rows, layout, flip, bands) -> Optional[List[Tuple[float, float]]]:
 
 
 def _chain_holds(balances, moves) -> bool:
-    for i in range(1, len(balances)):
-        wd, dep = moves[i]
-        if abs(balances[i - 1] + dep - wd - balances[i]) > PAISA:
-            return False
+    at = None
+    for bal, (wd, dep) in zip(balances, moves):
+        at = None if at is None else at + dep - wd
+        if bal is not None:
+            if at is not None and abs(at - bal) > PAISA:
+                return False
+            at = bal
     return True
+
+
+def _ends(balances, moves) -> Tuple[float, float]:
+    """What the account stood at before the first row and after the last."""
+    k = next(i for i, b in enumerate(balances) if b is not None)
+    opening = balances[k] - sum(dep - wd for wd, dep in moves[:k + 1])
+    return round(opening, 2), round(opening + sum(dep - wd for wd, dep in moves), 2)
+
+
+def _is_printed(value: float, raw_text: str) -> bool:
+    return any(abs(float(m.replace(',', '')) - abs(value)) <= PAISA for m in re.findall(r'(?:\d{1,3}(?:,\d{2,3})+|\d+)\.\d{2}(?!\d)', raw_text or ''))
 
 
 def read_table_pages(pages_lines, raw_text: str = '') -> Optional[Dict]:
     """R2 over lines of positioned words (one list per page). None when no single layout proves itself."""
+    return _read_pages(pages_lines, raw_text, daily=False) or _read_pages(pages_lines, raw_text, daily=True)
+
+
+def _read_pages(pages_lines, raw_text: str, daily: bool) -> Optional[Dict]:
     try:
-        rows, header_roles, opening_fig, closing_fig = _rows(pages_lines)
+        if daily:
+            period = _printed_period(raw_text)
+            pages_lines = _with_years(pages_lines, period) if period else pages_lines
+        rows, header_roles, opening_fig, closing_fig = _rows(pages_lines, daily)
     except Refused:
+        return None
+    if daily and not _balance_apart(rows):
         return None
     if len(rows) < MIN_ROWS:
         return None
@@ -388,20 +489,22 @@ def read_table_pages(pages_lines, raw_text: str = '') -> Optional[Dict]:
                 ds = [days[i] for i in order]
                 if any(ds[i] > ds[i + 1] for i in range(len(ds) - 1)):
                     continue  # the days must run forward in the order the chain runs
-                bal = [_signed_balance(rows[i]['balance']) for i in order]
+                bal = [_signed_balance(rows[i]['balance']) if rows[i]['balance'] else None for i in order]
                 mv = [moves[i] for i in order]
                 if not _chain_holds(bal, mv):
                     continue
-                opening = round(bal[0] - mv[0][1] + mv[0][0], 2)
+                opening, closing = _ends(bal, mv)
+                if daily and not (_is_printed(opening, raw_text) and (bal[-1] is not None or _is_printed(closing, raw_text))):
+                    continue
                 if opening_fig is not None and abs(_signed_balance(opening_fig) - opening) > PAISA:
                     continue
-                if closing_fig is not None and abs(_signed_balance(closing_fig) - bal[-1]) > PAISA:
+                if closing_fig is not None and abs(_signed_balance(closing_fig) - closing) > PAISA:
                     continue
                 key = tuple((i, mv[j]) for j, i in enumerate(order))
-                found.setdefault(key, (layout, flip, newest_first, order, mv, opening))
+                found.setdefault(key, (layout, flip, newest_first, order, mv, opening, closing))
     if len(found) != 1:
         return None  # none proves itself, or two different reads both do: never a guess
-    layout, flip, newest_first, order, mv, opening = next(iter(found.values()))
+    layout, flip, newest_first, order, mv, opening, closing = next(iter(found.values()))
 
     transactions = []
     for j, i in enumerate(order):
@@ -409,7 +512,7 @@ def read_table_pages(pages_lines, raw_text: str = '') -> Optional[Dict]:
         wd, dep = mv[j]
         printed = {round(a[0], 2): _digits(a[3]) for a in r['amounts']}
         clean = lambda v: printed.get(round(v, 2), f'{v:.2f}')  # noqa: E731
-        bal_text = _digits(r['balance'][3]) + (' Dr' if _signed_balance(r['balance']) < 0 else '')
+        bal_text = _digits(r['balance'][3]) + (' Dr' if _signed_balance(r['balance']) < 0 else '') if r['balance'] else ''
         t = {
             'date': days[i].strftime('%d-%m-%Y'),
             'particulars': r['narration'].strip(),
@@ -442,6 +545,11 @@ def read_table_pages(pages_lines, raw_text: str = '') -> Optional[Dict]:
         'date_order': date_order,
     }
     first, last = days[order[0]], days[order[-1]]
+    says = [f'No bank parser knows this layout: Karr read it by its table ({layout.replace("_", " ")}, '
+            f'{column_map["row_order"].replace("_", " ")}), and every balance {"it prints " if daily else ""}follows from the one before.']
+    ending = _printed_ending(raw_text) if daily else None
+    if daily and ending is None:
+        says.append('The page prints no ending balance that Karr could read, so compare the last lines with the statement.')
     fp, shape = layout_of_roles(header_roles, rows[0]['day'], month_first=(date_order == 'month_first'))
     return {
         'bank_name': _bank_name(raw_text),
@@ -450,15 +558,16 @@ def read_table_pages(pages_lines, raw_text: str = '') -> Optional[Dict]:
             'account_number': _account_number(raw_text),
             'ifsc': _ifsc(raw_text),
             'opening_balance': f'{abs(opening):.2f}' + (' Dr' if opening < 0 else ''),
-            'closing_balance': transactions[-1]['balance'],
+            'closing_balance': transactions[-1]['balance'] or f'{abs(closing):.2f}' + (' Dr' if closing < 0 else ''),
         },
         'period': _period(raw_text) or f"{first.strftime('%d/%m/%Y')} to {last.strftime('%d/%m/%Y')}",
         'transactions': transactions,
         'column_map': column_map,
         'layout_fingerprint': fp,
         'layout_shape': shape,
-        'warnings': [f'No bank parser knows this layout: Karr read it by its table ({layout.replace("_", " ")}, '
-                     f'{column_map["row_order"].replace("_", " ")}), and every balance follows from the one before.'],
+        'warnings': says,
+        # a page cut short still ties row by row: what it says it ends at tells (completeness.add_parser_proof)
+        **({'proof': {'closing': {'read': closing, 'printed': ending}}} if ending is not None else {}),
     }
 
 
