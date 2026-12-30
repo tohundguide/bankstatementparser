@@ -73,7 +73,7 @@ app.config['FEEDBACK_FOLDER'] = os.path.join(DATA_DIR, 'feedback')
 # The parser's own version: in /status, in every /api/v1 answer (the field and
 # the X-Parser-Version header) and kept by a reader beside every statement it
 # read, so a release that changes a reading can name the statements it touched.
-PARSER_VERSION = '2.6.0'
+PARSER_VERSION = '2.7.0'
 
 # Create necessary directories
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
