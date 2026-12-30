@@ -55,7 +55,19 @@
     "transactions": { "type": "array", "items": { "$ref": "#/$defs/line" } },
     "preview": { "type": "array", "items": { "type": "object" } },
     "warnings": { "type": "array", "items": { "type": "string" } },
-    "ocr_corrections": { "type": "array" }
+    "ocr_corrections": { "type": "array" },
+    "places": {
+      "type": "array",
+      "description": "2.6.0, only when the caller sent places=true and the file was read by OCR (a scan or a picture); also on a PARSE_FAILED answer. Where each word stands on its page: a line is a list of [word, left, top, right, bottom, confidence 0-100], the box in ten-thousandths of the page's width and height",
+      "items": {
+        "type": "object",
+        "required": ["page", "w", "h", "lines"],
+        "properties": {
+          "page": { "type": "integer" }, "w": { "type": "integer" }, "h": { "type": "integer" },
+          "lines": { "type": "array", "items": { "type": "array", "items": { "type": "array", "minItems": 6, "maxItems": 6 } } }
+        }
+      }
+    }
   },
   "$defs": {
     "line": {

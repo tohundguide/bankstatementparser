@@ -71,7 +71,7 @@ def test_a_stamp_over_a_scan_goes_to_ocr(tmp_path, monkeypatch):
     p = tmp_path / 'scan.pdf'
     p.write_bytes(pdf_bytes([[(500, 20, 'Page 1')], [(500, 20, 'Page 2')]]))
     calls = []
-    monkeypatch.setattr(te, '_extract_via_ocr', lambda fp: calls.append(fp) or 'READ BY OCR ' * 100)
+    monkeypatch.setattr(te, '_ocr_document', lambda fp: calls.append(fp) or ('READ BY OCR ' * 100, []))
     text, info = te.extract_text_info(str(p), '.pdf')
     assert calls and info['method'] == 'ocr' and text.startswith('READ BY OCR')
 
@@ -81,7 +81,7 @@ def test_a_text_statement_never_goes_to_ocr(tmp_path, monkeypatch):
             for i in range(30)]
     p = tmp_path / 'text.pdf'
     p.write_bytes(pdf_bytes([rows]))
-    monkeypatch.setattr(te, '_extract_via_ocr', lambda fp: pytest.fail('a text PDF was sent to OCR'))
+    monkeypatch.setattr(te, '_ocr_document', lambda fp: pytest.fail('a text PDF was sent to OCR'))
     _, info = te.extract_text_info(str(p), '.pdf')
     assert info['method'] == 'pdf_text'
 
@@ -93,15 +93,15 @@ def test_thin_layer_is_counted_per_page():
 
 
 def test_an_empty_page_is_read_again_over_a_flat_background(tmp_path, monkeypatch):
-    pytesseract = pytest.importorskip('pytesseract')
+    pytest.importorskip('pytesseract')
     p = tmp_path / 'photo.pdf'
     p.write_bytes(pdf_bytes([[(40, 300, 'x')]]))
     seen = []
 
-    def fake(img, config=None):
+    def fake(img):
         seen.append(img.mode)
-        return '' if len(seen) == 1 else 'SECOND PASS ' * 20
-    monkeypatch.setattr(pytesseract, 'image_to_string', fake)
+        return ('' if len(seen) == 1 else 'SECOND PASS ' * 20), ''
+    monkeypatch.setattr(te, '_read_image', fake)
     text = te._extract_via_ocr(str(p))
     assert len(seen) == 2 and seen[1] == 'L' and 'SECOND PASS' in text
 

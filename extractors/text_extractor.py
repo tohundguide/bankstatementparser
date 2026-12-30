@@ -14,6 +14,8 @@ import os
 import re
 import logging
 import shutil
+import subprocess
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -48,6 +50,8 @@ def extract_text_info(filepath: str, ext: str, password: str = None):
     Returns:
         (text, info) where info is
           {'method': 'text' | 'docx' | 'pdf_text' | 'ocr', 'pages': int | None}
+        and, for an OCR read, 'places': where every word stands on its page
+        (2.6.0; see _words_of), so a reader can show the line on the paper itself.
         'pages' is how many pages the PDF holds (what the reader saw); None for
         text and Word files. A reader that wants to say "amounts consistent,
         text unverified" for an OCR read needs 'method'; a reader checking a
@@ -61,6 +65,8 @@ def extract_text_info(filepath: str, ext: str, password: str = None):
         return _extract_from_docx(filepath), {'method': 'docx', 'pages': None}
     elif ext == '.pdf':
         return _extract_from_pdf_info(filepath, password=password)
+    elif ext in PICTURE_EXTS:
+        return _extract_from_picture(filepath)
     else:
         raise ValueError(f"Unsupported file format: {ext}")
 
@@ -210,7 +216,7 @@ def _extract_from_pdf_info(filepath: str, password: str = None):
     if not text.strip():
         logger.info("No text extracted — attempting OCR...")
         try:
-            text = _extract_via_ocr(filepath)
+            text, places = _ocr_document(filepath)
             if text.strip():
                 logger.info(f"Extracted {len(text)} chars via OCR")
                 if n_pages is None:
@@ -218,7 +224,7 @@ def _extract_from_pdf_info(filepath: str, password: str = None):
                         n_pages = _page_count(filepath, _find_poppler_path())
                     except Exception:
                         n_pages = None
-                return text, {'method': 'ocr', 'pages': n_pages}
+                return text, {'method': 'ocr', 'pages': n_pages, 'places': places}
         except ImportError as e:
             raise ValueError(
                 f"This appears to be a scanned/image-based PDF. "
@@ -252,14 +258,97 @@ def _thin_text_layer(text: str, n_pages) -> bool:
 def _ocr_over_thin_layer(filepath: str, text: str, n_pages):
     """OCR a PDF whose text layer is only a stamp; the OCR wins when it reads more."""
     try:
-        ocr = _extract_via_ocr(filepath)
+        ocr, places = _ocr_document(filepath)
     except Exception as e:
         logger.info(f"Thin text layer, OCR unavailable ({e}); keeping the text layer")
         return None
     if len(ocr.strip()) > len(text.strip()):
         logger.info(f"Thin text layer ({len(text.strip())} chars); OCR read {len(ocr)} chars")
-        return ocr, {'method': 'ocr', 'pages': n_pages}
+        return ocr, {'method': 'ocr', 'pages': n_pages, 'places': places}
     return None
+
+
+# A photo or a picture of a statement (2.6.0). HEIC is not here: Pillow cannot open it by itself.
+PICTURE_EXTS = ('.png', '.jpg', '.jpeg', '.webp')
+_MAX_PICTURE_PIXELS = 60_000_000
+_LONG_SIDE = (1400, 3600)      # a smaller picture is doubled, a larger one brought down, for the reading only
+
+
+def _extract_from_picture(filepath: str):
+    """
+    OCR one picture. It is turned the way its own EXIF says, as every browser shows it, so the places
+    returned fit the picture a person sees. The file itself is never changed.
+    """
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(filepath) as raw:
+            if raw.width * raw.height > _MAX_PICTURE_PIXELS:
+                raise ValueError('This picture is too large to read. Take it again at a normal size.')
+            img = ImageOps.exif_transpose(raw).convert('L')
+    except ValueError:
+        raise
+    except Exception as e:
+        logger.info(f"Picture could not be opened: {e}")
+        raise ValueError('This picture could not be opened. It may be damaged.')
+    long_side = max(img.size)
+    if long_side > _LONG_SIDE[1]:
+        img.thumbnail((_LONG_SIDE[1], _LONG_SIDE[1]))
+    elif long_side < _LONG_SIDE[0]:
+        img = img.resize((img.width * 2, img.height * 2), Image.LANCZOS)
+    import pytesseract
+    _configure_tesseract_cmd(pytesseract)
+    text, page = _ocr_image(img, 1)
+    return text, {'method': 'ocr', 'pages': 1, 'places': [page] if page else []}
+
+
+def _words_of(tsv: str, page_no: int):
+    """
+    Tesseract's TSV as one page of places: {'page', 'w', 'h', 'lines'}; each line a list of
+    [word, left, top, right, bottom, confidence], the box in ten-thousandths of the page's
+    width and height, so it fits the page at any size.
+    """
+    w = h = 0
+    lines, at = [], None
+    for row in tsv.splitlines()[1:]:
+        c = row.split('\t')
+        if len(c) < 12:
+            continue
+        if c[0] == '1':
+            w, h = int(c[8]), int(c[9])
+        word = c[11].strip()
+        if c[0] != '5' or not word or not w or not h:
+            continue
+        if at != c[2:5]:
+            at = c[2:5]
+            lines.append([])
+        x, y, dx, dy = (int(v) for v in c[6:10])
+        lines[-1].append([word, round(x * 10000 / w), round(y * 10000 / h), round((x + dx) * 10000 / w),
+                          round((y + dy) * 10000 / h), max(0, round(float(c[10])))])
+    return {'page': page_no, 'w': w, 'h': h, 'lines': lines} if w and h else None
+
+
+def _read_image(img):
+    """One Tesseract run for both the text and where each word stands."""
+    import pytesseract
+    with tempfile.TemporaryDirectory(prefix='ocr_') as d:
+        img.save(os.path.join(d, 'page.png'))
+        subprocess.run([pytesseract.pytesseract.tesseract_cmd, 'page.png', 'out', *_OCR_CONFIG.split(), 'txt', 'tsv'],
+                       cwd=d, check=True, capture_output=True, timeout=240)
+        with open(os.path.join(d, 'out.txt'), encoding='utf-8') as t, open(os.path.join(d, 'out.tsv'), encoding='utf-8') as v:
+            return t.read(), v.read()
+
+
+def _ocr_image(img, page_no: int):
+    text, tsv = _read_image(img)
+    if len(text.strip()) < _EMPTY_PAGE_CHARS:
+        # A phone photo of a printed page: grey, uneven light, and Tesseract
+        # reads nothing at all. Flattening the background first lets it read
+        # the page (parserscan: 0 -> ~1,700 characters a page). Only an empty
+        # page pays for the second pass; a page that read is never re-read.
+        again = _read_image(_flatten_background(img))
+        if len(again[0].strip()) > len(text.strip()):
+            text, tsv = again
+    return text, _words_of(tsv, page_no)
 
 
 def _get_common_passwords(filepath: str) -> list:
@@ -280,6 +369,11 @@ def _get_common_passwords(filepath: str) -> list:
 
 
 def _extract_via_ocr(filepath: str) -> str:
+    """The text of a scan (see _ocr_document, which also says where each word stands)."""
+    return _ocr_document(filepath)[0]
+
+
+def _ocr_document(filepath: str):
     """
     Extract text from a scanned / text-less PDF with Tesseract.
 
@@ -321,7 +415,7 @@ def _extract_via_ocr(filepath: str) -> str:
     logger.info(f"OCR: {page_count} page(s) at {dpi} dpi, {workers} worker(s), "
                 f"renderer={'poppler' if use_poppler else 'pdfium'}")
 
-    def ocr_page(page_no: int) -> str:
+    def ocr_page(page_no: int):
         try:
             if use_poppler:
                 try:
@@ -336,25 +430,17 @@ def _extract_via_ocr(filepath: str) -> str:
         except Exception as e:
             raise RuntimeError(f"Could not convert PDF page {page_no} to an image: {e}")
         try:
-            text = pytesseract.image_to_string(img, config=_OCR_CONFIG)
-            if len(text.strip()) < _EMPTY_PAGE_CHARS:
-                # A phone photo of a printed page: grey, uneven light, and Tesseract
-                # reads nothing at all. Flattening the background first lets it read
-                # the page (parserscan: 0 -> ~1,700 characters a page). Only an empty
-                # page pays for the second pass; a page that read is never re-read.
-                again = pytesseract.image_to_string(_flatten_background(img), config=_OCR_CONFIG)
-                if len(again.strip()) > len(text.strip()):
-                    text = again
+            text, page = _ocr_image(img, page_no)
         except Exception as e:
             logger.warning(f"  OCR page {page_no} failed: {e}")
-            return ''
+            return '', None
         logger.info(f"  OCR page {page_no}/{page_count}: {len(text)} chars")
-        return text
+        return text, page
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        texts = list(pool.map(ocr_page, range(1, page_count + 1)))
+        read = list(pool.map(ocr_page, range(1, page_count + 1)))
 
-    return '\n'.join(t for t in texts if t.strip())
+    return '\n'.join(t for t, _ in read if t.strip()), [p for _, p in read if p]
 
 
 _OCR_CONFIG = r'--oem 3 --psm 6'

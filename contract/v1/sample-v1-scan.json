@@ -1,6 +1,6 @@
 {
   "success": true,
-  "parser_version": "2.5.0",
+  "parser_version": "2.6.0",
   "bank_name": "State Bank of India",
   "account_info": {
     "account_number": "XXXXXXX0193",
