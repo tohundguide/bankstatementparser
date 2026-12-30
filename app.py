@@ -31,11 +31,11 @@ from datetime import datetime
 from flask import Flask, render_template, request, send_file, jsonify, redirect, url_for
 
 # Our modules
-from extractors.text_extractor import extract_text, extract_text_info, check_ocr_available
+from extractors.text_extractor import extract_text, extract_text_info, check_ocr_available, PICTURE_EXTS
 from parsers.registry import detect_bank, get_parser
 from parsers.base_parser import BaseBankParser
 from parsers import llm_parser
-from parsers.table_reader import read_table, text_layout
+from parsers.table_reader import read_table, text_layout, lines_of_places, read_table_pages
 from exporters.excel_exporter import export_to_excel, export_to_csv
 from statement_merger import merge_statements, verification_stats
 from completeness import add_parser_proof, check_completeness, completeness_warning
@@ -73,7 +73,7 @@ app.config['FEEDBACK_FOLDER'] = os.path.join(DATA_DIR, 'feedback')
 # The parser's own version: in /status, in every /api/v1 answer (the field and
 # the X-Parser-Version header) and kept by a reader beside every statement it
 # read, so a release that changes a reading can name the statements it touched.
-PARSER_VERSION = '2.5.0'
+PARSER_VERSION = '2.6.0'
 
 # Create necessary directories
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
@@ -1724,6 +1724,9 @@ def api_parse():
       - allow_ai (optional, default true): 'false' means a statement no parser
         knows is refused (PARSE_FAILED) instead of being read by the parser's
         own AI. Nothing an API caller sends is kept, learned from or cached.
+      - places (optional, default false, 2.6.0): 'true' adds 'places' to the
+        answer of a scan or a picture, read or not (PARSE_FAILED too): where
+        each word stands on its page, so the caller can show the line on the paper.
 
     Either 'file' or 'url' must be provided.
     """
@@ -1757,9 +1760,9 @@ def api_parse():
             _, ext = os.path.splitext(file.filename)
             ext = ext.lower()
 
-            if ext not in ['.pdf', '.docx', '.doc', '.txt', '.csv']:
+            if ext not in ['.pdf', '.docx', '.doc', '.txt', '.csv', *PICTURE_EXTS]:
                 return jsonify({
-                    'error': f'Unsupported file format: {ext}. Supported: PDF, DOCX, TXT, CSV',
+                    'error': f'Unsupported file format: {ext}. Supported: PDF, DOCX, TXT, CSV, PNG, JPG, WEBP',
                     'code': 'UNSUPPORTED_FORMAT',
                 }), 400
 
@@ -1770,9 +1773,9 @@ def api_parse():
             file.save(filepath)
 
         # Validate extension (for URL-downloaded files too)
-        if ext not in ['.pdf', '.docx', '.doc', '.txt', '.csv']:
+        if ext not in ['.pdf', '.docx', '.doc', '.txt', '.csv', *PICTURE_EXTS]:
             return jsonify({
-                'error': f'Unsupported file format: {ext}. Supported: PDF, DOCX, TXT, CSV',
+                'error': f'Unsupported file format: {ext}. Supported: PDF, DOCX, TXT, CSV, PNG, JPG, WEBP',
                 'code': 'UNSUPPORTED_FORMAT',
             }), 400
 
@@ -1796,6 +1799,8 @@ def api_parse():
                 'error': 'Could not extract meaningful text from the file.',
                 'code': 'EXTRACTION_FAILED',
             }), 400
+
+        places = {'places': read_info['places']} if read_info.get('places') and _form_flag(request.form.get('places'), default=False) else {}
 
         # 4. Detect bank
         bank_code = request.form.get('bank', 'auto')
@@ -1831,6 +1836,12 @@ def api_parse():
             else:
                 result = None
 
+        # 5c. The same proof over a scan or a photo (2.6.0): OCR says where each word stands, so its
+        #     table is read by the same rule, and a misread figure breaks the chain and refuses.
+        if not result and read_info.get('places'):
+            result = read_table_pages(lines_of_places(read_info['places']), raw_text)
+            result = post_process(result) if result and result.get('transactions') else None
+
         if not result and allow_ai and llm_parser.is_available():
             result = llm_parser.parse_with_llm(raw_text, persist=False)
             if result and result.get('transactions'):
@@ -1856,6 +1867,7 @@ def api_parse():
                 # the shape that was not read, so it can be counted (never a word of the statement)
                 'layout_fingerprint': unread_fp,
                 'layout_shape': unread_shape,
+                **places,
             }), 400
 
         # 6. Build full transaction list
@@ -1932,6 +1944,7 @@ def api_parse():
         )
         if complete_said:
             response_data['warnings'].append(complete_said)
+        response_data.update(places)
 
         # Optional: generate Excel/CSV and include download link
         if output_format == 'excel':

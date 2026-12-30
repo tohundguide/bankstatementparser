@@ -462,6 +462,16 @@ def read_table_pages(pages_lines, raw_text: str = '') -> Optional[Dict]:
     }
 
 
+def lines_of_places(places) -> List[List[List[dict]]]:
+    """An OCR read's places (extractors.text_extractor._words_of) as the lines R2 reads, in points of a 595-wide page."""
+    pages = []
+    for p in places or []:
+        kx, ky = 595 / 10000, 595 * p['h'] / p['w'] / 10000
+        pages.append([[{'text': w[0], 'x0': w[1] * kx, 'top': w[2] * ky, 'x1': w[3] * kx, 'bottom': w[4] * ky} for w in line]
+                      for line in p['lines']])
+    return pages
+
+
 def read_table(filepath: str, password: str = None, raw_text: str = '') -> Optional[Dict]:
     """R2 on a text PDF; None when it has no words, is locked, or no single layout proves itself."""
     try:
